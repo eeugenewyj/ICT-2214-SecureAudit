@@ -2,6 +2,7 @@ import json
 import pickle
 import os
 import sys
+import hashlib
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.preprocessing import StandardScaler
@@ -13,12 +14,17 @@ from sklearn.metrics import (
     confusion_matrix,
     classification_report
 )
-from sklearn.model_selection import cross_val_score, StratifiedKFold
+from sklearn.model_selection import cross_validate, StratifiedGroupKFold
+from sklearn.pipeline import make_pipeline
+from sklearn.base import clone
+from sklearn.metrics import make_scorer
+import sklearn
 
 # Add parent directory to path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.feature_extractor import PHPFeatureExtractor
+from training.dataset_utils import sample_group, validate_dataset
 
 
 def load_dataset(dataset_path):
@@ -28,11 +34,12 @@ def load_dataset(dataset_path):
     if not os.path.exists(dataset_path):
         raise FileNotFoundError(
             f"Dataset not found at {dataset_path}\n"
-            "Please run 'python generate_data.py' first"
+            "Please run 'python training/generate_dataset.py' first"
         )
 
-    with open(dataset_path, 'r') as f:
+    with open(dataset_path, 'r', encoding='utf-8') as f:
         dataset = json.load(f)
+    validate_dataset(dataset)
 
     print(f"Loaded dataset:")
     print(f"   Train samples: {len(dataset['train'])}")
@@ -81,9 +88,10 @@ def train_model(X_train, y_train):
         min_samples_split=20, # Increased from 5
         min_samples_leaf=10,  # Increased from 2
         max_features='sqrt',
+        class_weight='balanced',
         random_state=42,
         n_jobs=-1,
-        verbose=1
+        verbose=0
     )
 
     model.fit(X_train, y_train)
@@ -92,26 +100,29 @@ def train_model(X_train, y_train):
     return model
 
 
-def cross_validate_model(model, X_train, y_train, n_splits=5):
+def cross_validate_model(model, X_train, y_train, groups, n_splits=5):
     """
-    Run stratified k-fold cross-validation on the training set.
-
-    A large gap between CV score and held-out test score is the main
-    signal of overfitting.  Ideally CV mean and test F1 should be within
-    ~2-3 percentage points of each other.
+    Keep every template in one fold and fit preprocessing inside each fold.
+    X_train must contain raw, unscaled features.
     """
     print(f"\n{'='*60}")
     print(f"CROSS-VALIDATION  ({n_splits}-fold Stratified)")
     print(f"{'='*60}")
 
-    cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
-
-    metrics = {
-        'accuracy':  cross_val_score(model, X_train, y_train, cv=cv, scoring='accuracy'),
-        'precision': cross_val_score(model, X_train, y_train, cv=cv, scoring='precision'),
-        'recall':    cross_val_score(model, X_train, y_train, cv=cv, scoring='recall'),
-        'f1':        cross_val_score(model, X_train, y_train, cv=cv, scoring='f1'),
-    }
+    groups = np.asarray(groups)
+    class_groups = [len(set(groups[np.asarray(y_train) == label])) for label in (0, 1)]
+    n_splits = min(n_splits, *class_groups)
+    if n_splits < 2:
+        raise ValueError("Cross-validation needs at least two templates per class")
+    cv = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=42)
+    scoring = {'accuracy': 'accuracy'}
+    for name, metric in [('precision', precision_score), ('recall', recall_score), ('f1', f1_score)]:
+        scoring[name] = make_scorer(metric, zero_division=0)
+    scores = cross_validate(
+        make_pipeline(StandardScaler(), clone(model)), X_train, y_train,
+        groups=groups, cv=cv, scoring=scoring, error_score='raise'
+    )
+    metrics = {name: scores[f'test_{name}'] for name in scoring}
 
     print(f"\n{'Metric':<12} {'Mean':>8}  {'Std':>8}  {'Min':>8}  {'Max':>8}")
     print(f"{'-'*50}")
@@ -126,10 +137,10 @@ def cross_validate_model(model, X_train, y_train, n_splits=5):
 
     print(f"\n  Fold-by-fold F1 scores: {[f'{s:.4f}' for s in metrics['f1']]}")
 
-    # Overfitting warning — if CV F1 drops more than 5 points vs max
+    # Report limited generalization and instability without inferring their cause.
     cv_f1_mean = metrics['f1'].mean()
     if cv_f1_mean < 0.80:
-        print(f"\n  [WARNING] CV F1 mean ({cv_f1_mean:.4f}) is low — model may be underfitting.")
+        print(f"\n  [WARNING] CV F1 mean ({cv_f1_mean:.4f}) is low; more independent examples are needed.")
     elif metrics['f1'].std() > 0.05:
         print(f"\n  [WARNING] High variance across folds (std={metrics['f1'].std():.4f}) — "
               f"consider more data or stronger regularisation.")
@@ -155,16 +166,16 @@ def evaluate_model(model, X_test, y_test, cv_metrics=None, scaler=None):
         y_pred = model.predict(X_test)
 
     accuracy  = accuracy_score(y_test, y_pred)
-    precision = precision_score(y_test, y_pred)
-    recall    = recall_score(y_test, y_pred)
-    f1        = f1_score(y_test, y_pred)
+    precision = precision_score(y_test, y_pred, zero_division=0)
+    recall    = recall_score(y_test, y_pred, zero_division=0)
+    f1        = f1_score(y_test, y_pred, zero_division=0)
 
     print(f"\nAccuracy:  {accuracy:.4f} ({accuracy*100:.2f}%)")
     print(f"Precision: {precision:.4f} ({precision*100:.2f}%)")
     print(f"Recall:    {recall:.4f} ({recall*100:.2f}%)")
     print(f"F1 Score:  {f1:.4f} ({f1*100:.2f}%)")
 
-    cm = confusion_matrix(y_test, y_pred)
+    cm = confusion_matrix(y_test, y_pred, labels=[0, 1])
     print(f"\nConfusion Matrix:")
     print(f"                 Predicted")
     print(f"                Safe  Vulnerable")
@@ -172,7 +183,7 @@ def evaluate_model(model, X_test, y_test, cv_metrics=None, scaler=None):
     print(f"       Vulnerable {cm[1][0]:4d}  {cm[1][1]:4d}")
 
     print(f"\nDetailed Classification Report:")
-    print(classification_report(y_test, y_pred, target_names=['Safe', 'Vulnerable']))
+    print(classification_report(y_test, y_pred, labels=[0, 1], target_names=['Safe', 'Vulnerable'], zero_division=0))
 
     # ── Overfitting gap report ───────────────────────────────────────────
     if cv_metrics:
@@ -192,7 +203,7 @@ def evaluate_model(model, X_test, y_test, cv_metrics=None, scaler=None):
         for name in ('accuracy', 'precision', 'recall', 'f1'):
             cv_mean = cv_metrics[name]['mean']
             test_val = test_scores[name]
-            gap = test_val - cv_mean          # positive = test > CV (mild overfit)
+            gap = test_val - cv_mean
             abs_gap = abs(gap)
 
             if abs_gap < 0.03:
@@ -200,7 +211,7 @@ def evaluate_model(model, X_test, y_test, cv_metrics=None, scaler=None):
             elif abs_gap < 0.07:
                 status = "WARN"
             else:
-                status = "OVERFIT" if gap > 0 else "UNDERFIT"
+                status = "REVIEW"
 
             print(
                 f"{name:<12} "
@@ -214,9 +225,11 @@ def evaluate_model(model, X_test, y_test, cv_metrics=None, scaler=None):
         if abs(overall_gap) > 0.07:
             print(
                 f"\n  [ACTION REQUIRED] F1 gap of {overall_gap:+.4f} exceeds threshold.\n"
-                f"  → If test > CV: increase min_samples_leaf, reduce max_depth, or add more diverse data.\n"
-                f"  → If CV > test: your test split may be too small or skewed."
+                f"  Review sample size, split composition, and per-template errors;\n"
+                f"  this gap alone does not establish overfitting or underfitting."
             )
+        elif abs(overall_gap) >= 0.03:
+            print(f"\n  [WARNING] F1 gap of {overall_gap:+.4f}; interpret this small test set cautiously.")
         else:
             print(f"\n  [OK] F1 gap of {overall_gap:+.4f} is within acceptable range.")
 
@@ -230,7 +243,7 @@ def evaluate_model(model, X_test, y_test, cv_metrics=None, scaler=None):
     }
 
 
-def save_model(model, scaler, metrics, output_path, feature_names):
+def save_model(model, scaler, metrics, output_path, feature_names, training_metadata=None):
     """Save trained model and metadata"""
     print(f"\nSaving model to {output_path}...")
 
@@ -241,7 +254,8 @@ def save_model(model, scaler, metrics, output_path, feature_names):
         'scaler':        scaler,
         'metrics':       metrics,
         'feature_names': feature_names,
-        'n_features':    len(feature_names)
+        'n_features':    len(feature_names),
+        'training_metadata': training_metadata or {}
     }
 
     with open(output_path, 'wb') as f:
@@ -268,6 +282,12 @@ def display_feature_importance(model, feature_names, top_n=20):
 
     for i, idx in enumerate(indices[:top_n], 1):
         print(f"{i:<6} {feature_names[idx]:<40} {importances[idx]:.6f}")
+
+
+def file_sha256(path):
+    """Hash text artifacts consistently across LF and CRLF checkouts."""
+    with open(path, 'rb') as source:
+        return hashlib.sha256(source.read().replace(b'\r\n', b'\n')).hexdigest()
 
 
 def main():
@@ -301,14 +321,14 @@ def main():
     print("\nScaling features...")
     scaler = StandardScaler()
     X_train_scaled = scaler.fit_transform(X_train)
-    X_test_scaled  = scaler.transform(X_test)
     print("    Feature scaling complete")
 
     # Step 6: Train model
     model = train_model(X_train_scaled, y_train)
 
     # Step 7: Cross-validate on training data BEFORE looking at test set
-    cv_metrics = cross_validate_model(model, X_train_scaled, y_train, n_splits=5)
+    groups = [sample_group(sample) for sample in dataset['train']]
+    cv_metrics = cross_validate_model(model, X_train, y_train, groups=groups, n_splits=5)
 
     # Step 8: Evaluate on held-out test set + compare vs CV
     metrics = evaluate_model(model, X_test, y_test, cv_metrics=cv_metrics, scaler=scaler)
@@ -317,7 +337,21 @@ def main():
     display_feature_importance(model, feature_names)
 
     # Step 10: Save
-    save_model(model, scaler, metrics, model_path, feature_names)
+    source_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    source_files = [
+        'core/feature_extractor.py', 'core/pattern_registry.py',
+        'training/train_model.py', 'training/generate_dataset.py', 'training/dataset_utils.py',
+    ]
+    metadata = {
+        'sklearn_version': sklearn.__version__,
+        'dataset_sha256': file_sha256(dataset_path),
+        'source_sha256': {name: file_sha256(os.path.join(source_root, name)) for name in source_files},
+        'split_strategy': dataset['metadata']['split_strategy'],
+        'cv_strategy': 'StratifiedGroupKFold',
+        'unique_train_samples': len(dataset['train']),
+        'unique_test_samples': len(dataset['test']),
+    }
+    save_model(model, scaler, metrics, model_path, feature_names, training_metadata=metadata)
 
     print(f"\n{'='*60}")
     print(f"TRAINING COMPLETE!")

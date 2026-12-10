@@ -147,14 +147,14 @@ Pattern(
 Pattern(
     name="exec_stmt",
     vuln_type="sql_injection",
-    regex=r"(?:execute|exec)\s*\([^)]*\$_(?:GET|POST|REQUEST)",
+    regex=r"->\s*(?:query|exec)\s*\([^)]*\$_(?:GET|POST|REQUEST)",
     weight=70,
     cwe="CWE-89",
     owasp="A03:2021 - Injection",
     fix_priority="P1",
     remediation={
-        "title": "Validate Parameters Before Execution",
-        "description": "Ensure execute() does not receive raw superglobals."
+        "title": "Parameterize Raw SQL Execution",
+        "description": "Use placeholders in prepare() and pass input values separately to execute()."
     }
 ),
 

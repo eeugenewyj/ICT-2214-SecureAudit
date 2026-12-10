@@ -12,7 +12,7 @@ import re
 import argparse
 import json
 import urllib3
-from urllib.parse import urljoin, urlparse, parse_qs
+from urllib.parse import urljoin, urlparse, parse_qs, urldefrag
 from bs4 import BeautifulSoup
 from datetime import datetime
 from collections import deque
@@ -484,6 +484,11 @@ class HTMLCrawler:
         self.timeout = timeout
 
         self.visited_urls = set()
+        self.scanned_urls = set()
+        self.scan_errors = []
+        self.skipped_urls = []
+        self.fetch_errors = {}
+        self.enumerated_urls = set()
         self.discovered_urls = set()
         self.all_vulnerabilities = []
 
@@ -546,6 +551,7 @@ class HTMLCrawler:
                 )
             return response
         except requests.exceptions.RequestException as e:
+            self.fetch_errors[url] = str(e)
             return None
 
     def check_security_headers(self, response, url):
@@ -619,18 +625,16 @@ class HTMLCrawler:
 
         return findings
 
-    def normalize_url(self, url):
+    def normalize_url(self, url, base_url=None):
         """Normalize and resolve relative URLs."""
         if not url:
             return None
 
-        # Handle relative URLs
-        if url.startswith('/'):
-            return urljoin(self.target_url, url)
-        elif url.startswith(('http://', 'https://')):
-            return url
-        else:
-            return urljoin(self.target_url, url)
+        resolved = urldefrag(urljoin(base_url or self.target_url, url))[0]
+        parsed = urlparse(resolved)
+        if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc:
+            return None
+        return resolved
 
     def is_same_domain(self, url):
         """Check if URL belongs to target domain."""
@@ -654,10 +658,12 @@ class HTMLCrawler:
                 dir_name = future_to_dir[future]
                 try:
                     response = future.result()
-                    if response and response.status_code in [200, 301, 302, 403]:
+                    if response is not None and response.status_code in [200, 301, 302, 403]:
                         url = f"{self.target_url}/{dir_name}"
                         found_dirs.append((url, response.status_code))
                         self.discovered_urls.add(url)
+                        if response.status_code == 200:
+                            self.enumerated_urls.add(url)
                         status_indicator = "✓" if response.status_code == 200 else "⚠"
                         print(f"  [{status_indicator}] Found: {url} (Status: {response.status_code})")
                 except Exception as e:
@@ -685,12 +691,13 @@ class HTMLCrawler:
                     base, filename = future_to_file[future]
                     try:
                         response = future.result()
-                        if response and response.status_code == 200:
+                        if response is not None and response.status_code == 200:
                             url = f"{base}/{filename}"
                             content_length = len(response.content)
                             result = (url, content_length)
                             found_files.append(result)
                             self.discovered_urls.add(result[0])
+                            self.enumerated_urls.add(result[0])
                             print(f"  [+] Found file: {result[0]} (Size: {result[1]} bytes)")
                     except Exception as e:
                         pass
@@ -705,13 +712,23 @@ class HTMLCrawler:
         self.visited_urls.add(url)
         response = self.fetch_url(url)
 
-        if not response or response.status_code != 200:
+        if response is None:
+            self.scan_errors.append({'url': url, 'error': self.fetch_errors.get(url, 'Request failed')})
+            return []
+        if response.status_code != 200:
+            self.scan_errors.append({'url': url, 'error': f'HTTP {response.status_code}'})
             return []
 
+        page_url = response.url or url
+        if not self.is_same_domain(page_url):
+            self.scan_errors.append({'url': url, 'error': 'Redirected outside the target domain'})
+            return []
         content_type = response.headers.get('Content-Type', '')
         if 'text/html' not in content_type.lower():
+            self.skipped_urls.append({'url': url, 'reason': f'Unsupported content type: {content_type or "missing"}'})
             return []
 
+        self.scanned_urls.add(url)
         print(f"  [*] Crawling: {url} (Depth: {depth})")
 
         # Check cookie security flags
@@ -732,12 +749,14 @@ class HTMLCrawler:
 
         # Extract links
         soup = BeautifulSoup(response.text, 'html.parser')
+        base_tag = soup.find('base', href=True)
+        link_base = urljoin(page_url, base_tag['href']) if base_tag else page_url
         links = []
 
         # Get links from anchor tags
         for a_tag in soup.find_all('a', href=True):
             href = a_tag['href']
-            full_url = self.normalize_url(href)
+            full_url = self.normalize_url(href, link_base)
             if self.is_same_domain(full_url) and full_url not in self.visited_urls:
                 links.append(full_url)
                 self.discovered_urls.add(full_url)
@@ -745,14 +764,14 @@ class HTMLCrawler:
         # Get links from forms
         for form in soup.find_all('form', action=True):
             action = form['action']
-            full_url = self.normalize_url(action)
+            full_url = self.normalize_url(action, link_base)
             if self.is_same_domain(full_url):
                 self.discovered_urls.add(full_url)
 
         # Get links from scripts
         for script in soup.find_all('script', src=True):
             src = script['src']
-            full_url = self.normalize_url(src)
+            full_url = self.normalize_url(src, link_base)
             if self.is_same_domain(full_url):
                 self.discovered_urls.add(full_url)
 
@@ -761,23 +780,29 @@ class HTMLCrawler:
     def crawl(self):
         """Main crawling function using BFS."""
         print(f"\n[*] Starting crawl from {self.target_url}")
-        queue = deque([(self.target_url, 0)])
+        seeds = [self.target_url] + sorted(self.enumerated_urls - {self.target_url})
+        queue = deque((url, 0) for url in seeds if self.is_same_domain(url))
+        scheduled = set(seeds)
 
         while queue:
             url, depth = queue.popleft()
             links = self.crawl_page(url, depth)
 
             for link in links:
-                if link not in self.visited_urls:
+                if link not in self.visited_urls and link not in scheduled:
                     queue.append((link, depth + 1))
+                    scheduled.add(link)
 
     def generate_report(self, output_file=None):
         """Generate vulnerability report."""
+        scan_status = 'failed' if not self.scanned_urls else 'partial' if self.scan_errors else 'completed'
         report = {
             'scan_info': {
                 'target': self.target_url,
                 'scan_time': datetime.now().isoformat(),
-                'pages_scanned': len(self.visited_urls),
+                'pages_scanned': len(self.scanned_urls),
+                'urls_attempted': len(self.visited_urls),
+                'status': scan_status,
                 'urls_discovered': len(self.discovered_urls)
             },
             'summary': {
@@ -791,7 +816,9 @@ class HTMLCrawler:
                 'sqli_count': len([v for v in self.all_vulnerabilities if v['type'] == 'SQLI']),
                 'cookie_issues': len([v for v in self.all_vulnerabilities if v['type'] == 'COOKIE_SECURITY'])
             },
-            'discovered_urls': list(self.discovered_urls),
+            'discovered_urls': sorted(self.discovered_urls),
+            'scan_errors': list(self.scan_errors),
+            'skipped_urls': list(self.skipped_urls),
             'vulnerabilities': self.all_vulnerabilities
         }
 
@@ -1181,6 +1208,11 @@ class HTMLCrawler:
         print("="*60)
         print(f"Target: {report['scan_info']['target']}")
         print(f"Pages Scanned: {report['scan_info']['pages_scanned']}")
+        print(f"Scan Status: {report['scan_info']['status'].upper()}")
+        for error in report['scan_errors']:
+            print(f"[!] {error['url']}: {error['error']}")
+        for skipped in report['skipped_urls']:
+            print(f"[!] Skipped {skipped['url']}: {skipped['reason']}")
         print(f"URLs Discovered: {report['scan_info']['urls_discovered']}")
         print(f"\nVulnerabilities Found: {report['summary']['total_vulnerabilities']}")
         print(f"  - CRITICAL: {report['summary']['critical']}")
@@ -1234,7 +1266,9 @@ class HTMLCrawler:
         print("REMEDIATION RECOMMENDATIONS")
         print("="*60)
 
-        if not recommendations:
+        if not recommendations and report['scan_info']['status'] != 'completed':
+            print("\nScan incomplete; no conclusion about target safety can be made.")
+        elif not recommendations:
             print("\n✅ No vulnerabilities detected — no remediation required.")
             print("\nKeep these controls in place:")
             print("  • Server-side validation for all inputs")
@@ -1394,9 +1428,11 @@ def main():
     report = crawler.generate_report(output_file)
     crawler.print_summary(report)
 
-    print(f"\n[+] Scan complete! Report saved to: {output_file}")
+    print(f"\n[+] Scan {report['scan_info']['status']}. Report saved to: {output_file}")
 
     # Return exit code based on findings
+    if report['scan_info']['status'] != 'completed':
+        sys.exit(3)
     if report['summary']['critical'] > 0:
         sys.exit(2)
     elif report['summary']['high'] > 0:

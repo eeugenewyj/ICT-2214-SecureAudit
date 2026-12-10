@@ -1,5 +1,5 @@
 from flask import Blueprint, request, jsonify, current_app, render_template
-from datetime import datetime
+from datetime import datetime, timezone
 
 # Create Blueprint
 api = Blueprint("api", __name__)
@@ -36,7 +36,7 @@ def analyze_code():
 
         return jsonify({
             "success": True,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "results": raw_results,  # Keep original detailed results
             **formatted_results  # Add formatted fields at top level
         })
@@ -106,6 +106,30 @@ def format_results_for_frontend(results):
                     "remediation": indicator.get("remediation", {})
                 })
     
+    # An ML-only detection must not be followed by a SAFE banner.
+    ml = results.get("ml_prediction", {})
+    if ml.get("prediction") == "vulnerable":
+        confidence = round(float(ml.get("vulnerable_probability", 0)) * 100, 1)
+        # Probability is not a measure of exploit severity. Request manual review.
+        ml_severity = "MEDIUM"
+        if severity_rank[ml_severity] > severity_rank[max_severity]:
+            max_severity = ml_severity
+        max_score = max(max_score, confidence)
+        vulnerabilities.append({
+            "type": "ml_detection",
+            "severity": ml_severity,
+            "score": confidence,
+            "confidence": confidence,
+            "pattern": "ml_vulnerable_prediction",
+            "cwe": "Unclassified",
+            "owasp": "Manual review required",
+            "fix_priority": "P2",
+            "remediation": {
+                "title": "Review the model finding",
+                "description": "The model detected potentially vulnerable code. Inspect input handling and sensitive operations; no specific exploit has been confirmed."
+            }
+        })
+
     # Determine overall risk level
     if max_severity == "NONE" or not vulnerabilities:
         risk_level = "SAFE"
@@ -128,5 +152,5 @@ def health():
     return jsonify({
         "status": "healthy",
         "model_loaded": analyzer.model is not None,
-        "timestamp": datetime.utcnow().isoformat()
+        "timestamp": datetime.now(timezone.utc).isoformat()
     })

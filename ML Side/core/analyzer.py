@@ -34,6 +34,8 @@ class VulnerabilityAnalyzer:
                     # Validate feature dimensions match
                     expected_features = self.scaler.n_features_in_
                     actual_features = len(self.extractor.get_feature_names())
+                    if data.get("feature_names") != self.extractor.get_feature_names():
+                        raise ValueError("Model feature schema is stale; regenerate the model")
                     
                     if expected_features != actual_features:
                         print(f"⚠️  Warning: Feature dimension mismatch!")

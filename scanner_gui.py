@@ -411,6 +411,11 @@ class ScannerGUI:
 
         except Exception as e:
             print(f"\n[ERROR] {e}")
+            report = {
+                'scan_info': {'target': target, 'status': 'failed', 'pages_scanned': 0},
+                'scan_errors': [{'url': target, 'error': str(e)}],
+                'vulnerabilities': vulns,
+            }
         finally:
             sys.stdout = old_stdout
 
@@ -429,23 +434,38 @@ class ScannerGUI:
         self.output.insert(tk.END, output_text)
         self.output.see(tk.END)
 
-        self._render_findings(vulns)
-        self._render_recommendations(vulns)
+        scan_status = (report or {}).get('scan_info', {}).get('status', 'failed')
+        self._render_findings(vulns, scan_status)
+        if scan_status == 'completed':
+            self._render_recommendations(vulns)
+        else:
+            self.recommendations.delete('1.0', tk.END)
+            self.recommendations.insert(tk.END, 'Scan incomplete. Review the reported errors and skipped URLs, then scan again before assessing target safety.\n')
+            if vulns:
+                self.recommendations.insert(tk.END, build_recommendations(vulns))
 
         self.export_btn.state(["!disabled"])
-        self.status.config(text=f"Scan complete: {len(vulns)} finding(s)")
+        self.status.config(text=f"Scan {scan_status}: {len(vulns)} finding(s)")
 
-    def _render_findings(self, vulns):
+    def _render_findings(self, vulns, scan_status='completed'):
         self.findings.delete("1.0", tk.END)
 
         label, color = risk_label_and_color(vulns)
+        if scan_status != 'completed':
+            label, color = 'INCOMPLETE', NeonStyle.ORANGE
         bg = "#2a1020" if label in ("CRITICAL", "HIGH") else "#2a2410" if label == "MEDIUM" else "#1a2a10" if label in ("LOW", "NONE") else "#1a1f2a"
         border = color
 
         self.risk_frame.config(bg=bg, highlightbackground=border)
         self.risk_label.config(text=f"Risk Level: {label}", bg=bg, fg=color)
 
-        if not vulns:
+        if scan_status != 'completed':
+            self.findings.insert(tk.END, 'Scan incomplete; these results cannot establish that the target is safe.\n')
+            for error in (self.last_report or {}).get('scan_errors', []):
+                self.findings.insert(tk.END, f"  {error['url']}: {error['error']}\n")
+            for skipped in (self.last_report or {}).get('skipped_urls', []):
+                self.findings.insert(tk.END, f"  Skipped {skipped['url']}: {skipped['reason']}\n")
+        if not vulns and scan_status == 'completed':
             self.findings.insert(tk.END, "✅ No vulnerabilities reported by the crawler.\n")
             return
 
@@ -515,7 +535,7 @@ class ScannerGUI:
                 }
                 # Also include GUI fields for convenience
                 report["_gui"] = {
-                    "risk_level": risk_label_and_color(self.last_vulns)[0],
+                    "risk_level": 'INCOMPLETE' if report.get('scan_info', {}).get('status', 'failed') != 'completed' else risk_label_and_color(self.last_vulns)[0],
                     "findings_count": len(self.last_vulns)
                 }
                 report["_raw_output"] = self.last_output_text
